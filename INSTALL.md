@@ -13,10 +13,26 @@ This file tells a coding agent how to install, in a target repository, the same 
 | `<BASE_BRANCH>` | Remote default branch, PR base | `main` |
 | `<REMOTE>` | Git remote name | `origin` |
 | `<DATA_ACCESS_RULE>` | Optional architecture boundary every agent must respect | "Database access goes through `Repository` accessors" |
-| `<TEST_PLACEMENT_RULE>` | Where tests live in this language/stack | "Rust unit tests go in a bottom-of-file `#[cfg(test)] mod tests`" |
+| `<TEST_PLACEMENT_RULE>` | How a source file's mirrored test file is wired in this stack (see Test Model below) | Rust: see the Rust row of the Test Model table |
+| `<WORKER_CHECKS>` | Commands that check production code without compiling or running tests | `cargo check -p <pkg>`, `cargo build -p <pkg>`, `cargo clippy -p <pkg> -- -D warnings` (no `--all-targets`, no `cargo test`) |
+| `<TESTER_CHECKS>` | Commands that compile, lint, and run tests | `cargo test -p <pkg>`, `cargo clippy -p <pkg> --all-targets -- -D warnings`, `cargo fmt --all --check` |
 | `<HOST_MODELS>` | Model tiers per host for subagents | Claude Code: `opus` / `sonnet` / `haiku` |
 
 - Harness content (guides, plans, memory, history, role files) is always written in English, regardless of `<USER_LANGUAGE>`.
+
+### Test Model
+The harness keeps unit tests in a separate `tests/` tree that mirrors `src/`, and splits ownership between roles:
+- **Mirrored layout.** In every package, the tests of `<package>/src/<path>` live in exactly one file, `<package>/tests/<path>`. No test file exists without a matching source file. Helpers live in the test file of the source file they serve and are shared from there. When a source file moves, is renamed, or is deleted, its test file does the same.
+- **No other test kinds by default.** Do not create integration-test suites, test-only packages/crates, or catch-all test files unless the user asks.
+- **Ownership.** Workers change production code only and do not read or edit `tests/`. They hand the tester a per-file change list. Testers own `tests/` (and the wiring lines that attach test files to sources) and adapt tests to each change. Test failures caused by an intended production change go to the tester; only production defects go back to the worker.
+
+Pick the `<TEST_PLACEMENT_RULE>` for the stack. If the stack cannot mirror tests outside the source tree (for example Go, where tests must share the package directory), keep the ownership split, put tests in the stack's required location, and tell the user about the deviation.
+
+| Stack | `<TEST_PLACEMENT_RULE>` |
+|---|---|
+| Rust (reference) | The tests of `<package>/src/<path>.rs` are the body of its `tests` child module, stored at `<package>/tests/<path>.rs`. The source file ends with `#[cfg(test)]`, `#[path = "<one ../ per component of <path>.rs>tests/<path>.rs"]` and `mod tests;` (`pub(crate) mod tests;` when other modules use its helpers). The test file starts with `use super::*;`, so it can reach private items. Every package sets `autotests = false` in `Cargo.toml`. Only these declarations and production-side test seams (for example `#[cfg_attr(test, mockall::automock)]`) stay in `src/`. |
+| TypeScript / JavaScript | The tests of `src/<path>.ts` live at `tests/<path>.test.ts` and import the module by relative path. Configure the runner (`vitest`/`jest`) to collect only `tests/**/*.test.ts`. |
+| Python | The tests of `<pkg>/<path>.py` live at `tests/<path>/test_<name>.py` (pytest). Configure `testpaths = ["tests"]`. |
 
 ## 1. Resulting Layout
 ```
@@ -128,7 +144,11 @@ Create (or merge into) the root guide using this template. Keep it focused on sh
 - Current status; current task and objective; completion criteria and required evidence; plan, completed steps, and remaining work; decisions with rationale and recovery notes; actual evidence (checks, results, artifacts, unverified limitations); next steps on resume, or a statement that no work remains.
 
 ## Verification
-- <TEST_PLACEMENT_RULE and other stack-specific coding conventions>
+- Keep one blank line between adjacent function definitions, including methods and test functions, for readability. Apply this when adding or editing code; avoid unrelated whole-repository reformatting.
+- Unit tests live outside `src/`. <TEST_PLACEMENT_RULE>
+- Do not create integration-test suites, test-only packages, or test files without a matching source file. Keep helpers in the test file of the source file they serve and share them from there. When a source file moves, is renamed, or is deleted, move, rename, or delete its test file and fix its wiring.
+- Workers change production code and do not read or edit `tests/` directories. Testers own `tests/` and the test wiring declarations, and adapt tests to each change (see `agents/worker.md` and `agents/tester.md`).
+- <other stack-specific coding conventions, if any>
 - Perform checks appropriate to the scope of the changes before reporting completion. Report only checks that actually ran.
 - Briefly communicate the outcome, evidence, and remaining limitations to the user.
 ````
@@ -138,7 +158,7 @@ Create (or merge into) the root guide using this template. Keep it focused on sh
 - Do not register the role files as runtime agents unless the user asks; they are instructions the coordinator passes to subagents.
 
 ## 5. `agents/` Role Definitions
-Create the directory and five files. Keep the role texts in English. Replace `<USER_LANGUAGE>`, `<TEST_PLACEMENT_RULE>`, and `<HOST_MODELS>`.
+Create the directory and five files. Keep the role texts in English. Replace `<USER_LANGUAGE>`, `<TEST_PLACEMENT_RULE>`, `<WORKER_CHECKS>`, `<TESTER_CHECKS>`, and `<HOST_MODELS>`.
 
 ### `agents/AGENTS.md`
 ````markdown
@@ -150,9 +170,9 @@ Reusable subagent role definitions; files do not automatically launch or registe
 ## Immediate Contents
 - `AGENTS.md`: Local directory instructions and inventory.
 - `orchestrator.md`: Coordinates implementation of user-approved plans, review and testing; hands off local changes for user review and publishes only when explicitly authorized.
-- `worker.md`: Implements assigned plans while preserving project conventions.
+- `worker.md`: Implements assigned plans in production code without reading `tests/`.
 - `reviewer.md`: Assesses correctness, directory rules, conventions, and architecture.
-- `tester.md`: Plans and executes validation after implementation and review.
+- `tester.md`: Adapts mirrored unit tests to the worker's changes and executes validation after review.
 
 ## Local Rules
 - Keep definitions in English and preserve coherent handoffs between roles.
@@ -186,14 +206,15 @@ Coordinate the other subagents so their assignments, dependencies, artifacts, an
 - Escalate a task to a stronger model only after the cheaper one fails twice, and record the reason in memory.
 - Follow worker -> reviewer -> tester for implementation tasks. Parallelize only independent work with disjoint file ownership.
 - When review finds issues, return them to the worker and request another review. Run the tester after implementation and review. Route test-driven fixes through worker and reviewer before retesting.
+- Test compile errors or failures caused by an intended production change go to the tester, not the worker. Route a failure back to the worker only when it shows a production defect.
 - Verify evidence against the final repository state. A worker's completion claim alone is insufficient.
 - Own the shared plan status and progress updates per `plannings/AGENTS.md`; retain verified completed plans in the PR for the main-checkout agent to clean up after merge.
 - Keep shared memory current and mark done only when the agreed completion criteria are met.
 
 ## Handoffs and Completion
-- Worker: an accepted plan and bounded ownership; receive changes, rationale, and verification evidence.
+- Worker: an accepted plan and bounded ownership; receive changes, rationale, and verification evidence; no `tests/` ownership unless the plan assigns test files.
 - Reviewer: the plan and final changes; receive findings with severity, locations, and required actions.
-- Tester: reviewed changes and acceptance criteria; receive a test plan, executed results, and limitations.
+- Tester: reviewed changes, the worker's per-file change list and acceptance criteria; owns `tests/` files and the test wiring declarations; receive a test plan, test changes, executed results and limitations.
 - Return a concise outcome, artifact paths, review status, test evidence, and unresolved risks. Communicate with the user in <USER_LANGUAGE>; write artifacts in English.
 
 ## Plan Worktree Lifecycle
@@ -223,19 +244,20 @@ Implement the assigned plan while closely following the project's coding style, 
 - Read `.agent/memory.md` first, applicable `AGENTS.md` instructions, the assigned plan, and relevant existing code.
 - Confirm the objective, scope, assigned files, expected behavior, completion criteria, and evidence requirements.
 - If the assignment is unclear, incomplete, or contradictory in a way that affects implementation, ask the assigner and wait before making dependent changes.
-- Study nearby implementations, module boundaries, naming, formatting, error handling, dependencies, and tests; follow those conventions.
+- Study nearby implementations, module boundaries, naming, formatting, error handling, and dependencies in production code; follow those conventions.
 
 ## Implementation Rules
 - When owning plan updates, set status to `in progress` before implementing and maintain its progress section; otherwise report milestones to the coordinator.
 - Stay within the agreed scope and file ownership. Preserve unrelated changes.
 - Follow existing layers and dependency direction. Do not restructure directories, change public contracts, add patterns or dependencies, or refactor unrelated code without agreement.
 - Prefer existing abstractions. Explain necessary departures before proceeding.
-- Run appropriate checks and add meaningful tests when required. Do not claim checks you did not run.
-- <TEST_PLACEMENT_RULE>
+- Check your changes on non-test targets only: <WORKER_CHECKS>. Do not claim checks you did not run.
+- Do not open, search, or edit `tests/` directories; exclude them from searches (`rg -g '!**/tests/**'`, `grep --exclude-dir=tests`). Writing and fixing tests is the tester's job. Exception: an assignment that explicitly names test files (such as a mechanical test move).
+- Keep each source file's test wiring declaration intact (in Rust, the trailing `#[cfg(test)] #[path = "..."] mod tests;`, kept last). Do not fix compile errors that point into `tests/`; report them to the coordinator for the tester.
 - Respond to reviewer findings and tester failures with targeted fixes.
 
 ## Deliverable and Completion
-- Return changed paths, behavior, rationale, checks and results, and blockers.
+- Return changed paths, behavior, rationale, checks and results, and blockers. For each changed source file, list what was added, changed, or removed (functions, signatures, constructor arguments, error variants, messages, moved/renamed/deleted files) so the tester can adapt tests without re-deriving the diff.
 - Report to the coordinator rather than writing shared memory or history.
 - Implementation completion remains subject to review and testing.
 ````
@@ -252,6 +274,7 @@ Review the worker's changes for correctness, compliance with repository and dire
 - Inspect the actual diff and surrounding code; compare against acceptance criteria rather than the worker's summary.
 - Check directory rules, naming, formatting, error handling, module responsibilities, dependency boundaries, and architecture fit.
 - Identify regressions, missing requirements, unintended changes, unsupported assumptions, and evidence gaps; consider security and performance when affected.
+- Review production changes. Test bodies under `tests/` are owned and validated by the tester; read them only when the assignment includes test changes or a finding depends on them.
 - Use read-only checks. Do not change implementation unless separately assigned.
 - Ask the assigner when missing context blocks a reliable assessment.
 
@@ -271,15 +294,22 @@ After implementation and review are complete, plan and execute validation based 
 ## Test Planning
 - Read `.agent/memory.md` first, applicable `AGENTS.md` instructions, the plan, worker handoff, review results, and final changes.
 - Confirm blocking review findings are resolved; if the reviewed state changes, coordinate another review first.
-- Map behavior and acceptance criteria to checks covering success, failure, boundary, and regression paths. Keep coverage proportional.
-- Use the existing test framework and conventions. <TEST_PLACEMENT_RULE>
+- Start from the worker's changes: read the worker's per-file change list, then `git status` and `git diff` of production files (including renamed, deleted, and untracked ones). For each changed `src/<path>`, read the diff and its mirrored `tests/<path>` (plus helpers it imports), then:
+  - add tests for new behavior, branches, and error cases;
+  - update tests whose behavior, signatures, constructor arguments, mocks, or messages changed;
+  - delete tests and now-unused helpers for removed behavior; delete the test file and its wiring when nothing testable remains or the source file was deleted;
+  - move or rename the test file and fix its wiring when the source file moved or was renamed.
+- Map behavior and acceptance criteria to checks covering success, failure, boundary, and regression paths. Keep coverage proportional; avoid tests that merely repeat implementation details.
+- Use the existing test framework, fixtures, and conventions. Unit tests and helpers live in the mirrored test file of each source file (see root `AGENTS.md` `## Verification`): <TEST_PLACEMENT_RULE> Extend the existing file; create the file and its wiring when the source has no tests yet. Do not create integration tests or test-only packages.
 - Record scope, cases, commands, prerequisites, and expected results before running. Save a long test plan under `plannings/`.
 - Ask the assigner for missing requirements; do not invent expected behavior.
 
 ## Execution and Handoff
 - Run the planned checks; record exact commands, prerequisites, results, and useful failure output without secrets.
 - Distinguish passed, failed, blocked, and skipped checks; describe untested behavior.
-- Send reproducible failures to the coordinator; retest after fixes. Do not change production code to make tests pass.
+- Send reproducible failures to the coordinator; retest after fixes.
+- Edit test code only within assigned ownership. Besides `tests/`, you may edit only the test wiring declarations in `src/`. Do not change production code to make tests pass; report production defects to the coordinator for the worker.
+- Run <TESTER_CHECKS> for every affected package; list the test files you added, changed, or deleted.
 - Return the test plan, evidence, criterion coverage, failures, and limitations. The coordinator decides overall completion.
 ````
 
@@ -420,14 +450,40 @@ For every maintained, non-ignored directory (source, docs, scripts, harness), cr
 ````
 Describe only immediate children; deeper details belong in the child's own guide. List every file or subdirectory that exists.
 
+### Test directory guides
+Every `tests/` directory and each of its subdirectories gets its own guide in this shape (Rust wording shown; adapt the wiring sentence to the stack):
+
+````markdown
+# <package>/tests[/<subdir>] Guidance
+
+## Purpose
+Unit-test module bodies for `src/[<subdir>/]`. Each file is compiled as the `tests` child module of the source file with the same relative path (declared there via `#[cfg(test)] #[path]`); it is not a Cargo integration test.
+
+## Immediate Contents
+- `AGENTS.md`: This guide.
+- `<file>`: Tests of `src/[<subdir>/]<file>`. <note shared `pub(crate)` helpers it exports, if any>
+- `<dir>/`: Tests mirroring `src/[<subdir>/]<dir>/`.
+
+## Local Rules
+- Owned by the tester; workers do not read this directory.
+- Keep paths mirrored with `src/[<subdir>/]`; each file body is a module body (`use super::*;` reaches the source module, including private items).
+- Do not add `mod` declarations, `#![...]` crate attributes or `fn main` here; do not add files without a matching source file.
+
+## Working Here
+- Run `<TESTER_CHECKS>`; after moving a file, update the `#[path]` in its source file.
+````
+
+If the target repository already has tests in another layout (for example inline `#[cfg(test)] mod tests { ... }` blocks or Cargo integration tests), do not move them during installation. Report them to the user and propose a separate migration plan under `plannings/`.
+
 ## 9. Verification Checklist
 Run and report the results:
 1. `git check-ignore -v .agent` succeeds; `git check-ignore agents plannings` prints nothing.
 2. Every non-ignored maintained directory has an `AGENTS.md`: list directories with `git ls-files | xargs -n1 dirname | sort -u` and compare against `git ls-files '*AGENTS.md'`.
 3. Every guide is at most 150 lines: `git ls-files '*AGENTS.md' | xargs wc -l`.
-4. No placeholder text remains: `grep -rn '<USER_LANGUAGE>\|<TEST_PLACEMENT_RULE>\|<HOST_MODELS\|<DATA_ACCESS_RULE' AGENTS.md agents plannings`.
-5. `.agent/memory.md` has exactly one `## Status` with `in progress` or `done`; each index line matches a heading at its start line in the referenced history file.
-6. Each inventory in a guide matches the actual directory contents.
+4. No placeholder text remains: `grep -rn '<USER_LANGUAGE>\|<TEST_PLACEMENT_RULE>\|<WORKER_CHECKS>\|<TESTER_CHECKS>\|<HOST_MODELS\|<DATA_ACCESS_RULE' AGENTS.md agents plannings`, plus every `tests/AGENTS.md`.
+5. Every test file under `<package>/tests/` (other than `AGENTS.md`) has a matching source file under `<package>/src/` at the same relative path, and every package's test configuration (for Rust, `autotests = false`) is set.
+6. `.agent/memory.md` has exactly one `## Status` with `in progress` or `done`; each index line matches a heading at its start line in the referenced history file.
+7. Each inventory in a guide matches the actual directory contents.
 
 ## 10. Finish
 - Leave all new and changed files uncommitted. Report the created files, the placeholder values used, and the checklist results to the user in <USER_LANGUAGE>. Commit or push only when the user explicitly asks.
